@@ -24,6 +24,38 @@ function createResponse() {
   };
 }
 
+function seedProcessEnv(values) {
+  const previous = new Map(Object.keys(values).map((key) => [key, process.env[key]]));
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  return () => {
+    for (const [key, value] of previous) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  };
+}
+
+function expectProviderLaunch(ptyProcess, providerBackend, executable, args) {
+  if (providerBackend === 'bun-pty') expect(ptyProcess.options.env.NODE_CHANNEL_FD).toBe('');
+  else expect(ptyProcess.options.env).not.toHaveProperty('NODE_CHANNEL_FD');
+  expect(ptyProcess.options.env).not.toHaveProperty('ARGV0');
+
+  const requestedUnsetArgs = providerBackend === 'bun-pty' ? ['-u', 'NODE_CHANNEL_FD'] : [];
+  if (process.platform === 'linux') {
+    expect(ptyProcess.shell).toMatch(/\/env$/);
+    expect(ptyProcess.args).toEqual(['-u', 'ARGV0', ...requestedUnsetArgs, executable, ...args]);
+  } else if (process.platform === 'darwin' && requestedUnsetArgs.length > 0) {
+    expect(ptyProcess.shell).toMatch(/\/env$/);
+    expect(ptyProcess.args).toEqual([...requestedUnsetArgs, executable, ...args]);
+  } else {
+    expect(ptyProcess.shell).toBe(executable);
+    expect(ptyProcess.args).toEqual(args);
+  }
+}
+
 function createRuntime(server, overrides = {}) {
   const app = overrides.app ?? {
     post() {},
@@ -52,6 +84,7 @@ function createRuntime(server, overrides = {}) {
 
 describe('terminal runtime', () => {
   const createHarness = (overrides = {}) => {
+    const { providerBackend = 'fake-pty', ...runtimeOverrides } = overrides;
     const routes = { get: new Map(), post: new Map(), delete: new Map() };
     const processes = [];
     const app = {
@@ -60,7 +93,7 @@ describe('terminal runtime', () => {
       delete(route, handler) { routes.delete.set(route, handler); },
     };
     const loadPtyProvider = async () => ({
-      backend: 'fake-pty',
+      backend: providerBackend,
       spawn: (shell, args, options) => {
         const dataHandlers = new Set();
         const exitHandlers = new Set();
@@ -93,7 +126,7 @@ describe('terminal runtime', () => {
       fs: { promises: { stat: async () => ({ isDirectory: () => true }) } },
       searchPathFor: () => '/bin/sh',
       isExecutable: () => true,
-      ...overrides,
+      ...runtimeOverrides,
     });
     return { routes, processes, runtime };
   };
@@ -145,21 +178,35 @@ describe('terminal runtime', () => {
     expect(server.listenerCount('upgrade')).toBe(0);
   });
 
-  it('creates client-identified sessions and forwards bounded resize operations', async () => {
-    const harness = createHarness();
+  it.each(['bun-pty', 'node-pty'])('creates client-identified sessions and forwards bounded resize operations with %s', async (providerBackend) => {
+    const restoreEnv = seedProcessEnv({
+      PATH: '/augmented/bin',
+      NODE_CHANNEL_FD: '17',
+      ARGV0: '/path/to/OpenChamber/OpenChamber-1.17.2-linux-x86_64.AppImage',
+      BASH_XTRACEFD: '11',
+      BASH_ENV: '/tmp/openchamber-bash-env',
+      ENV: '/tmp/openchamber-env',
+      ELECTRON_RUN_AS_NODE: '1',
+    });
+    let harness;
     try {
+      harness = createHarness({ providerBackend });
       const response = createResponse();
-      await harness.routes.post.get('/api/terminal/create')({ body: { sessionId: 'term-1', cwd: '/repo', cols: 120, rows: 40, themeMode: 'light', terminalBackground: '#faf8f0', terminalForeground: '#1b1b1b' } }, response);
+      await harness.routes.post.get('/api/terminal/create')({ body: { sessionId: 'term-1', cwd: '/repo', cols: 120, rows: 40, shell: 'sh', themeMode: 'light', terminalBackground: '#faf8f0', terminalForeground: '#1b1b1b' } }, response);
       expect(response.body).toEqual({ sessionId: 'term-1', cols: 120, rows: 40, status: 'running' });
-      expect(harness.processes[0].options.cwd).toBe('/repo');
-      expect(harness.processes[0].options.env.COLORFGBG).toBe('0;15');
-      expect(harness.processes[0].options.env.NODE_CHANNEL_FD).toBe('');
-      expect(harness.processes[0].options.env).not.toHaveProperty('ARGV0');
-      expect(harness.processes[0].options.env).not.toHaveProperty('ELECTRON_RUN_AS_NODE');
-      if (process.platform === 'linux') {
-        expect(harness.processes[0].shell).toMatch(/\/env$/);
-        expect(harness.processes[0].args.slice(0, 3)).toEqual(['-u', 'ARGV0', expect.any(String)]);
+      expect(harness.processes[0].options).toMatchObject({ name: 'xterm-256color', cwd: '/repo', cols: 120, rows: 40 });
+      expect(harness.processes[0].options.env).toMatchObject({
+        PATH: '/augmented/bin',
+        TERM: 'xterm-256color',
+        COLORTERM: 'truecolor',
+        COLORFGBG: '0;15',
+      });
+      for (const variable of ['BASH_XTRACEFD', 'BASH_ENV', 'ENV', 'ELECTRON_RUN_AS_NODE']) {
+        expect(harness.processes[0].options.env).not.toHaveProperty(variable);
       }
+      expectProviderLaunch(harness.processes[0], providerBackend, '/bin/sh', []);
+      if (process.platform === 'win32') expect(harness.processes[0].options.useConpty).toBe(true);
+      else expect(harness.processes[0].options).not.toHaveProperty('useConpty');
       harness.processes[0].emitData('\u001b[?2031h\u001b]10;?\u0007\u001b]11;?\u0007\u001b[0c');
       expect(harness.processes[0].writes).toEqual(['\u001b]10;rgb:1b1b/1b1b/1b1b\u001b\\', '\u001b]11;rgb:fafa/f8f8/f0f0\u001b\\', '\u001b[?1;2c']);
 
@@ -176,7 +223,41 @@ describe('terminal runtime', () => {
       const invalid = createResponse();
       harness.routes.post.get('/api/terminal/:sessionId/resize')({ params: { sessionId: 'term-1' }, body: { cols: 1001, rows: 60 } }, invalid);
       expect(invalid.statusCode).toBe(400);
-    } finally { await harness.runtime.shutdown(); }
+    } finally {
+      restoreEnv();
+      await harness?.runtime.shutdown();
+    }
+  });
+
+  it('keeps unknown PTY providers on the conservative environment and launch policy', async () => {
+    const restoreEnv = seedProcessEnv({
+      PATH: '/augmented/bin',
+      NODE_CHANNEL_FD: '17',
+      ARGV0: '/path/to/OpenChamber/OpenChamber-1.17.2-linux-x86_64.AppImage',
+    });
+    let harness;
+    try {
+      harness = createHarness({ providerBackend: 'unknown-pty' });
+      const response = createResponse();
+      await harness.routes.post.get('/api/terminal/create')({ body: { sessionId: 'term-unknown-provider', cwd: '/repo', shell: 'sh' } }, response);
+
+      expect(response.statusCode).toBe(200);
+      expect(harness.processes[0].options.env.NODE_CHANNEL_FD).toBe('');
+      expect(harness.processes[0].options.env).not.toHaveProperty('ARGV0');
+      if (process.platform === 'linux') {
+        expect(harness.processes[0].shell).toMatch(/\/env$/);
+        expect(harness.processes[0].args).toEqual(['-u', 'ARGV0', '-u', 'NODE_CHANNEL_FD', '/bin/sh']);
+      } else if (process.platform === 'darwin') {
+        expect(harness.processes[0].shell).toMatch(/\/env$/);
+        expect(harness.processes[0].args).toEqual(['-u', 'NODE_CHANNEL_FD', '/bin/sh']);
+      } else {
+        expect(harness.processes[0].shell).toBe('/bin/sh');
+        expect(harness.processes[0].args).toEqual([]);
+      }
+    } finally {
+      restoreEnv();
+      await harness?.runtime.shutdown();
+    }
   });
 
   it('strips AppImage ARGV0 from PTY child environments', async () => {
@@ -200,19 +281,25 @@ describe('terminal runtime', () => {
     }
   });
 
-  it('lists available shells and uses the selected shell for create and restart', async () => {
+  it.each(['bun-pty', 'node-pty'])('lists available shells and uses the selected shell for create and restart with %s', async (providerBackend) => {
     const executables = new Set(['/bin/zsh', '/bin/bash', '/bin/sh']);
-    const harness = createHarness({
-      fs: {
-        promises: {
-          stat: async () => ({ isDirectory: () => true }),
-          readFile: async () => '/bin/zsh\n/bin/bash\n/bin/false\n',
-        },
-      },
-      searchPathFor: (name) => executables.has(`/bin/${name}`) ? `/bin/${name}` : null,
-      isExecutable: (candidate) => executables.has(candidate),
+    const restoreEnv = seedProcessEnv({
+      NODE_CHANNEL_FD: '17',
+      ARGV0: '/path/to/OpenChamber/OpenChamber-1.17.2-linux-x86_64.AppImage',
     });
+    let harness;
     try {
+      harness = createHarness({
+        providerBackend,
+        fs: {
+          promises: {
+            stat: async () => ({ isDirectory: () => true }),
+            readFile: async () => '/bin/zsh\n/bin/bash\n/bin/false\n',
+          },
+        },
+        searchPathFor: (name) => executables.has(`/bin/${name}`) ? `/bin/${name}` : null,
+        isExecutable: (candidate) => executables.has(candidate),
+      });
       const listed = createResponse();
       await harness.routes.get.get('/api/terminal/shells')({}, listed);
       expect(listed.body).toEqual(expect.arrayContaining([
@@ -225,25 +312,16 @@ describe('terminal runtime', () => {
       const created = createResponse();
       await harness.routes.post.get('/api/terminal/create')({ body: { sessionId: 'term-shell', cwd: '/repo', shell: 'zsh', loginShell: true } }, created);
       expect(created.statusCode).toBe(200);
-      if (process.platform === 'linux') {
-        expect(harness.processes[0].shell).toMatch(/\/env$/);
-        expect(harness.processes[0].args).toEqual(['-u', 'ARGV0', '/bin/zsh', '-l']);
-      } else {
-        expect(harness.processes[0].shell).toBe('/bin/zsh');
-        expect(harness.processes[0].args).toEqual(['-l']);
-      }
+      expectProviderLaunch(harness.processes[0], providerBackend, '/bin/zsh', ['-l']);
 
       const restarted = createResponse();
       await harness.routes.post.get('/api/terminal/:sessionId/restart')({ params: { sessionId: 'term-shell' }, body: { shell: 'bash', loginShell: true } }, restarted);
       expect(restarted.statusCode).toBe(200);
-      if (process.platform === 'linux') {
-        expect(harness.processes[1].shell).toMatch(/\/env$/);
-        expect(harness.processes[1].args).toEqual(['-u', 'ARGV0', '/bin/bash', '-l']);
-      } else {
-        expect(harness.processes[1].shell).toBe('/bin/bash');
-        expect(harness.processes[1].args).toEqual(['-l']);
-      }
-    } finally { await harness.runtime.shutdown(); }
+      expectProviderLaunch(harness.processes[1], providerBackend, '/bin/bash', ['-l']);
+    } finally {
+      restoreEnv();
+      await harness?.runtime.shutdown();
+    }
   });
 
   it('rejects invalid and unavailable explicit shells', async () => {

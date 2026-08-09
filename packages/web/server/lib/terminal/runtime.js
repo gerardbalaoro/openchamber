@@ -63,14 +63,26 @@ export function createTerminalRuntime({
       if (!args) throw new Error(`Terminal shell "${resolvedShell.id}" does not support login mode`);
       try {
         const env = { ...process.env, PATH: buildAugmentedPath(), TERM: 'xterm-256color', COLORTERM: 'truecolor', COLORFGBG: themeMode === 'light' ? '0;15' : '15;0' };
-        // The daemon's IPC fd is closed inside the PTY. An explicit override is
-        // required because bun-pty also inherits Bun's native process environment.
-        env.NODE_CHANNEL_FD = '';
+        let unsetVariables = [];
+        if (provider.backend === 'bun-pty') {
+          // The daemon's IPC fd is closed inside the PTY. Keep an explicit mask
+          // for bun-pty's native environment merge, then remove it at the shell.
+          env.NODE_CHANNEL_FD = '';
+          unsetVariables = ['NODE_CHANNEL_FD'];
+        } else if (provider.backend === 'node-pty') {
+          delete env.NODE_CHANNEL_FD;
+        } else {
+          // Unknown providers may merge the native environment like bun-pty;
+          // fail closed by masking the fd and removing the mask before the shell.
+          env.NODE_CHANNEL_FD = '';
+          unsetVariables = ['NODE_CHANNEL_FD'];
+        }
         delete env.BASH_XTRACEFD; delete env.BASH_ENV; delete env.ENV; delete env.ELECTRON_RUN_AS_NODE;
         // AppImage exports ARGV0; zsh would otherwise rewrite argv[0] for every command (#2588).
-        // bun-pty also merges the native OS environ, so wrap with `env -u ARGV0` on Linux.
+        // The launch helper preserves Linux `ARGV0` cleanup and removes requested
+        // provider masks on Linux/macOS without changing direct launches elsewhere.
         stripAppImageArgv0Leak(env);
-        const launch = resolveLinuxPtyLaunch(executable, args);
+        const launch = resolveLinuxPtyLaunch(executable, args, process.platform, unsetVariables);
         const options = { name: 'xterm-256color', cwd, cols, rows, env, ...(process.platform === 'win32' ? { useConpty: true } : {}) };
         return { process: provider.spawn(launch.executable, launch.args, options), backend: provider.backend, shell: resolvedShell.id, loginShell };
       } catch (error) { lastError = error; }

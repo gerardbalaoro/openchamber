@@ -49,26 +49,42 @@ export function clearAppImageArgv0FromProcessEnv() {
 }
 
 /**
- * Resolve a Linux PTY launch that drops native `ARGV0` before the shell starts.
+ * Resolve a PTY launch that drops host-private variables before the shell starts.
  *
  * `bun-pty` merges the OS environ into the child, so deleting `ARGV0` from the
  * JS env object alone is not enough. Wrapping with `env -u ARGV0` unsets it
- * before execing the real shell. No-op on non-Linux platforms.
+ * before execing the real shell. On macOS, wrapping is only needed when an
+ * additional variable must be removed. Other platforms launch directly.
  *
  * @param {string} executable
  * @param {string[]} args
+ * @param {NodeJS.Platform} platform
+ * @param {string[]} unsetVariables
  * @returns {{ executable: string, args: string[] }}
  */
-export function resolveLinuxPtyLaunch(executable, args = []) {
-  if (process.platform !== 'linux') {
+export function resolveLinuxPtyLaunch(executable, args = [], platform = process.platform, unsetVariables = []) {
+  const requestedUnsetVariables = [...new Set(unsetVariables)];
+  const shouldWrap = platform === 'linux'
+    || (platform === 'darwin' && requestedUnsetVariables.length > 0);
+  if (!shouldWrap) {
     return { executable, args };
   }
   const envBinary = LINUX_ENV_BINARIES.find((candidate) => existsSync(candidate));
   if (!envBinary) {
+    if (requestedUnsetVariables.length > 0) {
+      throw new Error(`Unable to unset required PTY environment variables (${requestedUnsetVariables.join(', ')}): /usr/bin/env or /bin/env is unavailable`);
+    }
     return { executable, args };
   }
+  const variablesToUnset = platform === 'linux'
+    ? [...new Set(['ARGV0', ...requestedUnsetVariables])]
+    : requestedUnsetVariables;
   return {
     executable: envBinary,
-    args: ['-u', 'ARGV0', executable, ...args],
+    args: [
+      ...variablesToUnset.flatMap((variable) => ['-u', variable]),
+      executable,
+      ...args,
+    ],
   };
 }
